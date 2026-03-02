@@ -1,6 +1,8 @@
 import os
 import json
+import re
 from datetime import datetime
+from io import BytesIO
 from typing import List, Dict, Any, Optional, Tuple
 
 import numpy as np
@@ -34,6 +36,23 @@ def normalize_symbol(user_input: str) -> str:
     return symbol
 
 
+# 台股常見代碼 → 中文名稱對照（給新聞搜尋與 UI 使用）
+MANUAL_TW_NAME_MAP: Dict[str, str] = {
+    "2330": "台積電",
+    "2317": "鴻海",
+    "2303": "聯電",
+    "2454": "聯發科",
+    "0050": "元大台灣50",
+    "0056": "元大高股息",
+    "00878": "國泰永續高股息",
+    "00929": "復華台灣科技優息",
+    "00919": "群益台灣精選高息",
+    "00940": "元大台灣價值高息",
+    "00915": "凱基優選高股息30",
+    "00850": "元大台灣ESG永續",
+}
+
+
 def base_symbol_for_news(symbol_resolved: str) -> str:
     """
     產生較適合用於新聞搜尋的「基礎代號」：
@@ -48,7 +67,10 @@ def base_symbol_for_news(symbol_resolved: str) -> str:
 
 
 def try_get_company_name(symbol_resolved: str) -> str:
-    """嘗試從 yfinance 取得公司名，用於新聞關鍵字加強。"""
+    """優先使用手動台股對照，否則嘗試從 yfinance 取得公司名，用於新聞關鍵字加強。"""
+    base = base_symbol_for_news(symbol_resolved)
+    if base in MANUAL_TW_NAME_MAP:
+        return MANUAL_TW_NAME_MAP[base]
     try:
         info = yf.Ticker(symbol_resolved).info or {}
         name = info.get("longName") or info.get("shortName") or ""
@@ -379,7 +401,7 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
 def fetch_latest_news(symbol: str, max_results: int = 5) -> List[Dict[str, Any]]:
     """
     新聞抓取策略（更適合台股/非美股）：
-    - 先嘗試 ddgs.news（多種 query）
+    - 先嘗試 ddgs.news（多種 query，台股優先用中文名稱）
     - 若無結果，再用 ddgs.text（多語系 query、台股關鍵字）
     """
     symbol_resolved = symbol
@@ -901,9 +923,23 @@ def log_to_csv(symbol_input: str, symbol_resolved: str, latest_row: pd.Series, l
         pass
 
 
+def parse_position_pct(position_size: Any) -> Optional[float]:
+    """從 '25%' 或 '20 % 倉位' 這類字串中抓出百分比，轉成 0.x 浮點數。"""
+    if position_size is None:
+        return None
+    s = str(position_size)
+    m = re.search(r"(\d+(?:\.\d+)?)", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(1)) / 100.0
+    except ValueError:
+        return None
+
+
 # ================= App 主流程 =================
 
-def analyze_single_symbol(symbol_input: str) -> Optional[Dict[str, Any]]:
+def analyze_single_symbol(symbol_input: str, total_budget: float) -> Optional[Dict[str, Any]]:
     symbol_resolved = normalize_symbol(symbol_input)
     st.write(f"## {symbol_resolved}")
     st.caption(f"輸入代號 (Input)：`{symbol_input}`")
@@ -950,19 +986,86 @@ def analyze_single_symbol(symbol_input: str) -> Optional[Dict[str, Any]]:
         with c4:
             st.metric("ADX_14", f"{latest_row.get('ADX_14'):.2f}" if pd.notna(latest_row.get("ADX_14")) else "N/A")
 
-        st.markdown("### 決策(Decision)")
         if llm_decision:
-            d1, d2, d3 = st.columns([1, 1, 2])
+            d1, d2, d3 = st.columns([1, 1, 1])
+            decision_raw = str(llm_decision.get("decision", "N/A"))
+            decision_upper = decision_raw.upper()
+            # 顏色：Buy 紅色、Sell 綠色，其餘白色
+            if decision_upper == "BUY":
+                color = "red"
+            elif decision_upper == "SELL":
+                color = "green"
+            else:
+                color = "white"
+
             with d1:
-                st.metric("決策(Decision)", str(llm_decision.get("decision", "N/A")))
+                st.markdown("**決策(Decision)**")
+                # 數字部分字級拉大，接近 st.metric 的數字大小
+                st.markdown(
+                    f"<span style='color:{color}; font-weight:800; font-size:2.5rem;'>{decision_raw}</span>",
+                    unsafe_allow_html=True,
+                )
             with d2:
-                st.metric("信心(Confidence)", str(llm_decision.get("confidence", "N/A")))
+                st.markdown("**信心(Confidence)**")
+                st.markdown(
+                    f"<span style='font-weight:800; font-size:2.5rem;'>{llm_decision.get('confidence', 'N/A')}</span>",
+                    unsafe_allow_html=True,
+                )
             with d3:
-                st.metric("部位(Position Size)", str(llm_decision.get("position_size", "N/A")))
+                st.markdown("**部位(Position Size)**")
+                st.markdown(
+                    f"<span style='font-weight:800; font-size:2.5rem;'>{llm_decision.get('position_size', 'N/A')}</span>",
+                    unsafe_allow_html=True,
+                )
 
             st.write(f"**停損(Stop Loss)**：{llm_decision.get('stop_loss', 'N/A')}")
             # Reason 用可換行的文字區塊顯示（不會被截斷）
             st.info(f"**理由(Reason)**：{llm_decision.get('reason', '')}")
+
+            # 依照可用資金與建議部位換算「建議下單量」
+            if total_budget and pd.notna(latest_row.get("Close")):
+                pct = parse_position_pct(llm_decision.get("position_size"))
+                if pct:
+                    close_price = float(latest_row.get("Close"))
+                    alloc_capital = total_budget * pct
+                    if close_price > 0:
+                        # 台股預設一張 1000 股，其它市場以 1 股為單位
+                        base = base_symbol_for_news(symbol_resolved)
+                        is_tw_equity = symbol_resolved.upper().endswith(".TW") and base.isdigit()
+                        unit_share = 1000 if is_tw_equity else 1
+                        units = int(alloc_capital // (close_price * unit_share))
+                        shares = units * unit_share
+                        # 以「建議倉位」計算的單位數
+                        if units > 0:
+                            if is_tw_equity:
+                                st.success(
+                                    f"依照總資金 **{total_budget:,.0f}** 與建議部位 **{pct*100:.1f}%**，"
+                                    f"約可買 **{units} 張（{shares} 股）**，單價約 {close_price:.2f}。"
+                                )
+                            else:
+                                st.success(
+                                    f"依照總資金 **{total_budget:,.0f}** 與建議部位 **{pct*100:.1f}%**，"
+                                    f"約可買 **{shares} 股**，單價約 {close_price:.2f}。"
+                                )
+                        else:
+                            # 建議倉位下不足一單位，但實際總資金仍可買進
+                            max_units = int(total_budget // (close_price * unit_share))
+                            max_shares = max_units * unit_share
+                            if max_units > 0:
+                                note = (
+                                    "若嚴格遵守建議倉位，理論上不足以買進 1 單位；"
+                                    "若願意稍微放寬倉位，最多可買 "
+                                )
+                                if is_tw_equity:
+                                    st.warning(
+                                        f"{note}**{max_units} 張（{max_shares} 股）**，單價約 {close_price:.2f}。"
+                                    )
+                                else:
+                                    st.warning(
+                                        f"{note}**{max_shares} 股**，單價約 {close_price:.2f}。"
+                                    )
+                            else:
+                                st.caption("總資金相對單價仍偏小，目前難以買進 1 單位。")
         else:
             st.warning("【提醒】無法取得 LLM 決策結果（請確認 GEMINI_API_KEY / 模型設定）。")
 
@@ -1037,6 +1140,18 @@ def analyze_single_symbol(symbol_input: str) -> Optional[Dict[str, Any]]:
                 df_log = pd.read_csv(LOG_FILE, encoding="utf-8-sig")
                 df_log = df_log[df_log["symbol_resolved"] == symbol_resolved].tail(50)
                 st.dataframe(df_log, width="stretch")
+
+                if not df_log.empty:
+                    # 下載本檔歷史紀錄為 Excel
+                    buffer = BytesIO()
+                    df_log.to_excel(buffer, index=False, engine="openpyxl")
+                    buffer.seek(0)
+                    st.download_button(
+                        label="下載本檔紀錄 (Excel)",
+                        data=buffer,
+                        file_name=f"{symbol_resolved}_logs.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
             except Exception:
                 st.write("讀取紀錄失敗。")
         else:
@@ -1067,6 +1182,10 @@ def main():
         st.text_input("模型(Model)", value=GEMINI_MODEL, disabled=True)
         st.text_input("資料區間(Period)", value="6mo", disabled=True)
         st.text_input("K 線頻率(Interval)", value="1d", disabled=True)
+        total_budget = st.number_input(
+            "可用總資金 (Budget)", min_value=0.0, value=0.0, step=10000.0,
+            help="用於計算建議部位張數 / 股數（不會上傳到雲端，只在瀏覽器端運算）。"
+        )
         st.caption("提示：API Key / 模型請用環境變數設定 `GEMINI_API_KEY`、`GEMINI_MODEL_ID`。")
 
     default_symbols = "2330, 0050"
@@ -1085,7 +1204,7 @@ def main():
 
     for sym in symbols_input_list:
         with st.spinner(f"分析 {sym} 中..."):
-            result = analyze_single_symbol(sym)
+            result = analyze_single_symbol(sym, total_budget)
             if result:
                 all_results.append(result)
         st.markdown("---")

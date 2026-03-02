@@ -5,4 +5,5 @@ plotly
 ddgs
 requests
 streamlit>=1.36.0
+openpyxl
 
